@@ -158,22 +158,60 @@ class AutoLanguageSwitchApp(ZApplication):
             return self.round_success(f'已切到{tab_name}')
         return self.round_retry(f'没切到{tab_name}', wait=1)
 
-    def _resolve_row_cy(
-        self,
-        screen: ndarray,
-        row: GraphicsRow,
-        label_matches: list | None = None,
-    ) -> int:
-        """定位行中心 y 坐标：优先用标签列 OCR 对齐，读不到时回退默认值。"""
-        if not row.label_keywords:
-            return row.row_cy
-        matches = label_matches if label_matches is not None else self._get_label_matches(screen)
-        for match in matches:
-            if self._match_any_keyword(match.data, row.label_keywords, percent=1.0):
-                cy = round(match.center.y)
-                if abs(cy - row.row_cy) <= 45:
-                    return cy
-        return row.row_cy
+    def _scroll_panel(self, clicks: int) -> None:
+        """在右侧设置面板上滚动，正数向下。"""
+        self.ctx.controller.scroll(clicks, lang_screen.PANEL_SCROLL_POINT)
+        time.sleep(lang_screen.SCROLL_WAIT)
+
+    def _find_label_cy(self, row: GraphicsRow, label_matches: list) -> int | None:
+        # 0.75 容忍 4 字标签错 1 字（实机见过「渲染精度」读成「涫染精度」）
+        for match in label_matches:
+            if self._match_any_keyword(match.data, row.label_keywords, percent=0.75):
+                return round(match.center.y)
+        return None
+
+    @staticmethod
+    def _is_row_disabled(row_cy: int, label_matches: list) -> bool:
+        """行下方出现「此选项不可用」提示即视为该行被其他选项锁定（如开启超分辨率时）。"""
+        for match in label_matches:
+            dy = match.center.y - row_cy
+            if 0 < dy <= lang_screen.DISABLED_HINT_MAX_DY and any(
+                keyword in match.data for keyword in lang_screen.DISABLED_HINT_KEYWORDS
+            ):
+                return True
+        return False
+
+    def _locate_row(self, row: GraphicsRow) -> tuple[ndarray, int, bool] | None:
+        """滚动面板直到行标签可见且整个下拉框能落在屏幕内。
+
+        不同显卡的画面页行数不同（光线追踪、超分辨率等行只在支持的显卡上出现），
+        所以不能用固定坐标。返回 (截图, 行中心 y, 是否被锁定)，找不到返回 None。
+        """
+        max_cy = (
+            lang_screen.DROPDOWN_MAX_Y
+            - lang_screen.DROPDOWN_OFFSET_Y
+            - lang_screen.DROPDOWN_ROW_HEIGHT * (len(row.options) - 1)
+        )
+        scrolled_to_top = False
+        for _ in range(lang_screen.ROW_LOCATE_MAX_TRIES):
+            screen = self.screenshot()
+            matches = self._get_label_matches(screen)
+            cy = self._find_label_cy(row, matches)
+            if cy is None:
+                # 先回到顶部再逐步向下找，避免目标行已经滚到上方
+                if not scrolled_to_top:
+                    self._scroll_panel(-lang_screen.SCROLL_TO_TOP_CLICKS)
+                    scrolled_to_top = True
+                else:
+                    self._scroll_panel(lang_screen.SCROLL_MAX_CLICKS)
+                continue
+            if lang_screen.ROW_MIN_CY <= cy <= max_cy:
+                return screen, cy, self._is_row_disabled(cy, matches)
+            target_cy = (lang_screen.ROW_MIN_CY + max_cy) // 2
+            clicks = round((cy - target_cy) / lang_screen.SCROLL_PX_PER_CLICK)
+            clicks = max(-lang_screen.SCROLL_MAX_CLICKS, min(lang_screen.SCROLL_MAX_CLICKS, clicks))
+            self._scroll_panel(clicks)
+        return None
 
     def _read_row_value(self, screen: ndarray, row: GraphicsRow, row_cy: int | None = None) -> str:
         """读一行下拉框的当前规范值，读不到或认不出返回空串。"""
@@ -183,17 +221,30 @@ class AutoLanguageSwitchApp(ZApplication):
         text = ''.join(match.data for match in sorted(matches, key=lambda item: (item.y, item.x)))
         return row.match_ocr_text(text)
 
+    def _read_located_row(self, row: GraphicsRow) -> str:
+        """滚动定位到行再读当前值，找不到行或读不出返回空串。"""
+        located = self._locate_row(row)
+        if located is None:
+            return ''
+        screen, row_cy, _ = located
+        return self._read_row_value(screen, row, row_cy)
+
     def _apply_row(self, row: GraphicsRow, target: str) -> OperationRoundResult:
         """把一行下拉框改成目标值。"""
         target_norm = row.normalize(target)
         if not target_norm:
             return self.round_fail(status=f'{row.label} 目标值 {target} 不在可选项里')
 
-        screen = self.screenshot()
-        row_cy = self._resolve_row_cy(screen, row)
+        located = self._locate_row(row)
+        if located is None:
+            return self.round_retry(status=f'找不到 {row.label} 这一行', wait=0.5)
+        screen, row_cy, disabled = located
         current = self._read_row_value(screen, row, row_cy)
         if current == target_norm:
             return self.round_success(status=f'{row.label} 已经是 {target_norm}')
+        if disabled:
+            log.warning(f'{row.label} 被其他画面选项锁定（如超分辨率），保持 {current or "原值"} 不改')
+            return self.round_success(status=f'{row.label} 不可用，跳过')
 
         self._click_point(row.value_point(row_cy), lang_screen.DROPDOWN_OPEN_WAIT)
         option_point = row.dropdown_point(target_norm, row_cy)
@@ -291,9 +342,7 @@ class AutoLanguageSwitchApp(ZApplication):
         if self.snapshot.original_language != '':
             return self.round_success('已有原始语言记录')
 
-        screen = self.screenshot()
-        row_cy = self._resolve_row_cy(screen, lang_screen.LANGUAGE_ROW)
-        value = self._read_row_value(screen, lang_screen.LANGUAGE_ROW, row_cy)
+        value = self._read_located_row(lang_screen.LANGUAGE_ROW)
         if value == '':
             return self.round_retry('读不到当前游戏语言，稍后重试', wait=0.5)
 
@@ -328,12 +377,9 @@ class AutoLanguageSwitchApp(ZApplication):
         if self.snapshot.original_fps != '':
             return self.round_success('已有原始档位记录')
 
-        screen = self.screenshot()
-        label_matches = self._get_label_matches(screen)
         values: dict[str, str] = {}
         for row in lang_screen.ROWS:
-            row_cy = self._resolve_row_cy(screen, row, label_matches=label_matches)
-            values[row.config_key] = self._read_row_value(screen, row, row_cy)
+            values[row.config_key] = self._read_located_row(row)
 
         if all(value == '' for value in values.values()):
             return self.round_retry('读不到当前画质，稍后重试', wait=0.5)
@@ -381,9 +427,7 @@ class AutoLanguageSwitchApp(ZApplication):
         if self.snapshot.original_font != '':
             return self.round_success('已有原始字体记录')
 
-        screen = self.screenshot()
-        row_cy = self._resolve_row_cy(screen, lang_screen.FONT_ROW)
-        value = self._read_row_value(screen, lang_screen.FONT_ROW, row_cy)
+        value = self._read_located_row(lang_screen.FONT_ROW)
         if value == '':
             return self.round_retry('读不到当前字体，稍后重试', wait=0.5)
 
